@@ -15,7 +15,8 @@ background analysis and a Django admin dashboard for reviewing results.
   let Celery Beat process pending conversations every minute.
 - **Reports API** — list and filter analyses by sentiment, resolution,
   escalation and overall-score band, ordered by overall score, plus a
-  summary rollup and a CSV export over the filtered set.
+  summary rollup, a per-day trends rollup, and a CSV export over the
+  filtered set.
 - **Admin dashboard** — manage conversations, messages, and analyses from
   Django admin.
 
@@ -35,7 +36,7 @@ analysis/                  Django app
   serializers.py           API serializers (`message` field maps to Message.text)
   views.py                 Conversation / analyse / reports endpoints
   tasks.py                 Celery tasks (single + scheduled batch analysis)
-  tests.py                 64-test suite: analyzer, API, filters, summary, export, tasks
+  tests.py                 70-test suite: analyzer, API, filters, summary, trends, export, tasks
 conversation_analyzer/     Django project (settings, celery app)
 sample_data/               Example payload accepted verbatim by the API
 ```
@@ -146,6 +147,12 @@ spaCy model installed.
   lower-inclusive and upper-exclusive, with the top band closed so a perfect
   1.0 counts); rate and averages are null when no analyses match, and the
   distribution is zero-filled.
+  `GET /api/reports/trends/` applies the same filters and returns a
+  per-day rollup over the trailing `days` window (default 30, allowed
+  1-365; anything else returns 400): `days`, the `since` cutoff date, and
+  a `daily` list with one entry per UTC calendar day that has at least one
+  analysis, each carrying `date`, `analyses`, `average_overall_score`,
+  `resolved` and `resolution_rate`; days with no analyses are omitted.
   `GET /api/reports/export/` applies the same filters and ordering but
   ignores pagination, streaming every matching row as a CSV attachment
   (`reports.csv`) with conversation id/title, all metric scores, sentiment,
