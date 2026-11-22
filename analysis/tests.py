@@ -5,8 +5,10 @@ Run with: python manage.py test
 import csv
 import io
 import json
+from datetime import timedelta
 
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -682,4 +684,82 @@ class ReportExportTests(TestCase):
 
     def test_export_rejects_unrecognized_boolean_filter(self):
         response = self.client.get('/api/reports/export/?resolution=maybe')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ReportTrendTests(TestCase):
+    """The /api/reports/trends/ per-day rollup."""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def _make_analysis(self, score, resolution, when, sentiment='neutral'):
+        conversation = Conversation.objects.create(title='t')
+        analysis = ConversationAnalysis.objects.create(
+            conversation=conversation,
+            clarity_score=0.5, relevance_score=0.5, accuracy_score=0.5,
+            completeness_score=0.5, sentiment=sentiment, sentiment_score=0.0,
+            empathy_score=0.5, avg_response_time=5.0, resolution=resolution,
+            escalation_needed=False, fallback_count=0, overall_score=score,
+        )
+        # auto_now_add stamps now() on create; override for time travel.
+        ConversationAnalysis.objects.filter(id=analysis.id).update(created_at=when)
+        return analysis
+
+    def _daily(self, query=''):
+        response = self.client.get('/api/reports/trends/' + query)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    def test_trends_empty_store_returns_no_days(self):
+        data = self._daily()
+        self.assertEqual(data['daily'], [])
+        self.assertEqual(data['days'], 30)
+
+    def test_trends_buckets_by_day(self):
+        now = timezone.now()
+        yesterday = now - timedelta(days=1)
+        self._make_analysis(0.8, True, now)
+        self._make_analysis(0.6, False, now)
+        self._make_analysis(0.4, True, yesterday)
+        daily = self._daily()['daily']
+        self.assertEqual([row['date'] for row in daily],
+                         [yesterday.date().isoformat(), now.date().isoformat()])
+        first, second = daily
+        self.assertEqual(first['analyses'], 1)
+        self.assertAlmostEqual(first['average_overall_score'], 0.4)
+        self.assertEqual(first['resolved'], 1)
+        self.assertEqual(first['resolution_rate'], 1.0)
+        self.assertEqual(second['analyses'], 2)
+        self.assertAlmostEqual(second['average_overall_score'], 0.7)
+        self.assertEqual(second['resolved'], 1)
+        self.assertEqual(second['resolution_rate'], 0.5)
+
+    def test_trends_days_window_excludes_older_analyses(self):
+        now = timezone.now()
+        self._make_analysis(0.9, True, now)
+        self._make_analysis(0.1, False, now - timedelta(days=10))
+        data = self._daily('?days=5')
+        self.assertEqual(data['days'], 5)
+        self.assertEqual(len(data['daily']), 1)
+        self.assertAlmostEqual(data['daily'][0]['average_overall_score'], 0.9)
+        self.assertEqual(len(self._daily()['daily']), 2)
+
+    def test_trends_respects_filters(self):
+        now = timezone.now()
+        yesterday = now - timedelta(days=1)
+        self._make_analysis(0.9, True, now, sentiment='negative')
+        self._make_analysis(0.3, True, yesterday, sentiment='positive')
+        daily = self._daily('?sentiment=positive')['daily']
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0]['date'], yesterday.date().isoformat())
+        self.assertAlmostEqual(daily[0]['average_overall_score'], 0.3)
+
+    def test_trends_rejects_bad_days_values(self):
+        for query in ('?days=banana', '?days=0', '?days=-3', '?days=366'):
+            response = self.client.get('/api/reports/trends/' + query)
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_trends_rejects_bad_filters_too(self):
+        response = self.client.get('/api/reports/trends/?resolution=maybe')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
