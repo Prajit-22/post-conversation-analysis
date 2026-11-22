@@ -1,12 +1,15 @@
 import csv
+from datetime import timedelta
 
 from django.http import HttpResponse
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from django.db.models import Avg, Count
+from django.db.models import Avg, Count, Q
+from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 
 from .models import Conversation, ConversationAnalysis
 from .serializers import (
@@ -106,6 +109,11 @@ def parse_score_param(request, name):
 # lower-inclusive and upper-exclusive, except the top band, which is closed
 # so a perfect 1.0 is counted.
 SCORE_BANDS = [(0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0)]
+
+# Trailing window for the trends endpoint: how many days back it looks by
+# default, and the largest window a caller can ask for.
+DEFAULT_TREND_DAYS = 30
+MAX_TREND_DAYS = 365
 
 
 class ReportViewSet(viewsets.ReadOnlyModelViewSet):
@@ -224,6 +232,54 @@ class ReportViewSet(viewsets.ReadOnlyModelViewSet):
             },
             'by_sentiment': by_sentiment,
             'score_distribution': self._score_distribution(queryset),
+        })
+
+    @action(detail=False, methods=['get'])
+    def trends(self, request):
+        """Per-day rollup of the filtered report set, for time-series views.
+
+        Applies the same filters as the list endpoint, then buckets analyses
+        by the calendar day of ``created_at`` (UTC) inside the trailing
+        ``days`` window (default 30, allowed 1-365). Days with no analyses
+        are omitted, so a dashboard draws gaps instead of fake zeros.
+        """
+        raw = request.query_params.get('days')
+        if raw is None or raw == '':
+            days = DEFAULT_TREND_DAYS
+        else:
+            try:
+                days = int(raw)
+            except ValueError:
+                raise ValidationError({'days': "Use a whole number of days."})
+            if not 1 <= days <= MAX_TREND_DAYS:
+                raise ValidationError(
+                    {'days': f"Use between 1 and {MAX_TREND_DAYS} days."})
+        since = timezone.now() - timedelta(days=days)
+        rows = (
+            self.get_queryset()
+            .filter(created_at__gte=since)
+            .annotate(day=TruncDate('created_at'))
+            .values('day')
+            .annotate(
+                analyses=Count('id'),
+                avg_overall=Avg('overall_score'),
+                resolved=Count('id', filter=Q(resolution=True)),
+            )
+            .order_by('day')
+        )
+        return Response({
+            'days': days,
+            'since': since.date().isoformat(),
+            'daily': [
+                {
+                    'date': row['day'].isoformat(),
+                    'analyses': row['analyses'],
+                    'average_overall_score': round(row['avg_overall'], 3),
+                    'resolved': row['resolved'],
+                    'resolution_rate': round(row['resolved'] / row['analyses'], 3),
+                }
+                for row in rows
+            ],
         })
 
     @staticmethod
