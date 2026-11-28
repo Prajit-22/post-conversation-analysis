@@ -5,7 +5,7 @@ Run with: python manage.py test
 import csv
 import io
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.test import TestCase
 from django.utils import timezone
@@ -763,3 +763,88 @@ class ReportTrendTests(TestCase):
     def test_trends_rejects_bad_filters_too(self):
         response = self.client.get('/api/reports/trends/?resolution=maybe')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ReportDateFilterTests(TestCase):
+    """The analyzed_after / analyzed_before window on the reports API."""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def _make_analysis(self, when, score=0.5):
+        conversation = Conversation.objects.create(title='t')
+        analysis = ConversationAnalysis.objects.create(
+            conversation=conversation,
+            clarity_score=0.5, relevance_score=0.5, accuracy_score=0.5,
+            completeness_score=0.5, sentiment='neutral', sentiment_score=0.0,
+            empathy_score=0.5, avg_response_time=5.0, resolution=True,
+            escalation_needed=False, fallback_count=0, overall_score=score,
+        )
+        # auto_now_add stamps now() on create; override for time travel.
+        ConversationAnalysis.objects.filter(id=analysis.id).update(created_at=when)
+        return analysis
+
+    def _fixture(self):
+        base = datetime(2026, 11, 20, 12, 0, tzinfo=dt_timezone.utc)
+        for days, score in ((0, 0.4), (5, 0.6), (6, 0.8)):
+            self._make_analysis(base + timedelta(days=days), score)
+
+    def _ids(self, query):
+        response = self.client.get('/api/reports/' + query)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return [row['overall_score'] for row in response.data['results']]
+
+    def test_after_excludes_older_analyses(self):
+        self._fixture()
+        self.assertEqual(self._ids('?analyzed_after=2026-11-25'), [0.8, 0.6])
+
+    def test_before_includes_the_whole_named_day(self):
+        self._fixture()
+        self.assertEqual(self._ids('?analyzed_before=2026-11-25'), [0.6, 0.4])
+
+    def test_exact_datetime_bounds_are_inclusive(self):
+        self._fixture()
+        self.assertEqual(
+            self._ids('?analyzed_after=2026-11-25T12:00:00Z'), [0.8, 0.6])
+        self.assertEqual(
+            self._ids('?analyzed_before=2026-11-25T12:00:00Z'), [0.6, 0.4])
+
+    def test_date_window_combines_both_ends(self):
+        self._fixture()
+        self.assertEqual(
+            self._ids('?analyzed_after=2026-11-21&analyzed_before=2026-11-26'),
+            [0.8, 0.6])
+
+    def test_inverted_window_is_a_bad_request(self):
+        self._fixture()
+        response = self.client.get(
+            '/api/reports/?analyzed_after=2026-11-26&analyzed_before=2026-11-25')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_invalid_values_are_bad_requests(self):
+        self._fixture()
+        for query in ('?analyzed_after=banana', '?analyzed_before=25-11-2026'):
+            response = self.client.get('/api/reports/' + query)
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_window_applies_to_summary_and_export(self):
+        self._fixture()
+        summary = self.client.get('/api/reports/summary/?analyzed_after=2026-11-26')
+        self.assertEqual(summary.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary.data['total_analyses'], 1)
+        export = self.client.get('/api/reports/export/?analyzed_before=2026-11-20')
+        self.assertEqual(export.status_code, status.HTTP_200_OK)
+        rows = export.content.decode().strip().splitlines()
+        self.assertEqual(len(rows), 2)  # header + one data row
+
+    def test_trends_respects_the_date_window(self):
+        now = timezone.now()
+        self._make_analysis(now, score=0.9)
+        self._make_analysis(now - timedelta(days=10), score=0.1)
+        cutoff = (now - timedelta(days=5)).date().isoformat()
+        response = self.client.get(
+            f'/api/reports/trends/?days=30&analyzed_before={cutoff}')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        daily = response.data['daily']
+        self.assertEqual(len(daily), 1)
+        self.assertAlmostEqual(daily[0]['average_overall_score'], 0.1)
