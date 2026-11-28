@@ -14,7 +14,7 @@ background analysis and a Django admin dashboard for reviewing results.
 - **On-demand and scheduled analysis** — trigger analysis through the API, or
   let Celery Beat process pending conversations every minute.
 - **Reports API** — list and filter analyses by sentiment, resolution,
-  escalation and overall-score band, ordered by overall score, plus a
+  escalation and overall-score band, or by analysis-date window, ordered by overall score, plus a
   summary rollup, a per-day trends rollup, and a CSV export over the
   filtered set.
 - **Admin dashboard** — manage conversations, messages, and analyses from
@@ -36,7 +36,7 @@ analysis/                  Django app
   serializers.py           API serializers (`message` field maps to Message.text)
   views.py                 Conversation / analyse / reports endpoints
   tasks.py                 Celery tasks (single + scheduled batch analysis)
-  tests.py                 70-test suite: analyzer, API, filters, summary, trends, export, tasks
+  tests.py                 78-test suite: analyzer, API, filters, summary, trends, export, tasks
 conversation_analyzer/     Django project (settings, celery app)
 sample_data/               Example payload accepted verbatim by the API
 ```
@@ -134,7 +134,12 @@ spaCy model installed.
   Boolean filters accept `true`/`false`, `1`/`0` or `yes`/`no` (any case);
   anything else returns 400. Numeric `min_score`/`max_score` bound the
   `overall_score` (0..1, boundaries inclusive); a non-numeric,
-  out-of-range or inverted band returns 400. Results can be ordered with `?ordering=`
+  out-of-range or inverted band returns 400. `analyzed_after`/
+  `analyzed_before` bound the analysis timestamp: an ISO date
+  (`2026-11-25`) or datetime (`2026-11-25T14:30:00Z`); a bare date covers
+  that whole UTC day, naive datetimes are read as UTC, both ends are
+  inclusive, and an unparsable value or inverted window returns 400.
+  Results can be ordered with `?ordering=`
   (`overall_score`, `created_at`); the default is highest score first.
   `GET /api/reports/summary/` applies the same filters and returns
   `total_analyses`, `resolved`, `resolution_rate`, `escalations`,
