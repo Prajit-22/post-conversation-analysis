@@ -1,5 +1,6 @@
 import csv
-from datetime import timedelta
+import re
+from datetime import datetime, timedelta, timezone as stdlib_timezone
 
 from django.http import HttpResponse
 from rest_framework import viewsets, status
@@ -105,6 +106,34 @@ def parse_score_param(request, name):
     return value
 
 
+def parse_datetime_param(request, name, date_means='start'):
+    """Return an aware instant for a date-window query parameter, or None when absent.
+
+    Accepts an ISO 8601 date (``2026-11-25``) or datetime
+    (``2026-11-25T14:30:00Z``). A bare date means the start of that UTC day,
+    or its last microsecond with ``date_means='end'``, so a date window
+    includes both ends. Naive datetimes are read as UTC; an explicit offset
+    is honored. Anything unparsable raises a 400 instead of silently
+    ignoring the window, matching parse_bool_param.
+    """
+    raw = request.query_params.get(name)
+    if raw is None or raw == '':
+        return None
+    text = raw.strip()
+    date_only = re.fullmatch(r'\d{4}-\d{2}-\d{2}', text) is not None
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValidationError({name: "Use an ISO 8601 date or datetime (UTC)."})
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=stdlib_timezone.utc)
+    if date_only and date_means == 'end':
+        value = value + timedelta(days=1) - timedelta(microseconds=1)
+    return value
+
+
 # Overall-score histogram bands for the summary rollup. Bands are
 # lower-inclusive and upper-exclusive, except the top band, which is closed
 # so a perfect 1.0 is counted.
@@ -139,6 +168,17 @@ class ReportViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(overall_score__gte=min_score)
         if max_score is not None:
             queryset = queryset.filter(overall_score__lte=max_score)
+        analyzed_after = parse_datetime_param(self.request, 'analyzed_after')
+        analyzed_before = parse_datetime_param(self.request, 'analyzed_before',
+                                               date_means='end')
+        if (analyzed_after is not None and analyzed_before is not None
+                and analyzed_after > analyzed_before):
+            raise ValidationError(
+                {'analyzed_after': "analyzed_after cannot exceed analyzed_before."})
+        if analyzed_after is not None:
+            queryset = queryset.filter(created_at__gte=analyzed_after)
+        if analyzed_before is not None:
+            queryset = queryset.filter(created_at__lte=analyzed_before)
         return queryset
 
 
